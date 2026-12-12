@@ -1,0 +1,1317 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lantern Keeper — a night maze</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #05070f; height: 100%; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center;
+         font-family: Georgia, "Times New Roman", serif; }
+  #stage { position: relative; }
+  canvas { display: block; border-radius: 10px; box-shadow: 0 0 60px rgba(20,30,80,.65), 0 0 8px #000;
+           background: #070b18; cursor: pointer; }
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="cv" width="1280" height="720" tabindex="0"
+  aria-label="Lantern Keeper maze game. Arrow keys or WASD to walk, click a lit tile to path there."></canvas></div>
+<script>
+"use strict";
+/* Lantern Keeper — carry a lantern through a night maze, light the map as you
+   walk, and reach the lighthouse before the oil runs out.
+   One static file, no libraries, no network: open it and play. */
+
+// ---------- small utilities ----------
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const lerp = (a, b, t) => a + (b - a) * t;
+const key2 = (x, y) => x + "," + y;
+function mulberry32(seed) {           // tiny deterministic PRNG, one per maze
+  let a = seed >>> 0;
+  return function () {
+    a = (a + 0x6D2B79F5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+function hash2(x, y, s) {             // stable per-tile decoration hash
+  let h = (x * 374761393 + y * 668265263 + s * 1442695041) >>> 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+const DIRS = [ { x: 1, y: 0, name: "right" }, { x: -1, y: 0, name: "left" },
+               { x: 0, y: 1, name: "down" },  { x: 0, y: -1, name: "up" } ];
+
+// ---------- level definitions ----------
+const LEVELS = [
+  { n: 15, doors: 0, flasks: 1, oilFactor: 2.5, name: "The Outer Wall" },
+  { n: 19, doors: 1, flasks: 2, oilFactor: 2.0, name: "The Locked Garden" },
+  { n: 23, doors: 2, flasks: 2, oilFactor: 1.6, name: "The Deep Dark" },
+];
+const LIGHT_RADIUS = 3.2;             // lantern reach, in tiles
+
+// ---------- maze generation ----------
+// Recursive backtracker over the odd lattice. The result is a tree: exactly
+// one route between any two tiles, which is what lets a gate truly gate.
+// Loops are braided in afterwards, inside each gated region only.
+function carveMaze(n, rand) {
+  const wall = [];
+  for (let y = 0; y < n; y++) wall.push(new Array(n).fill(true));
+  const stack = [[1, 1]];
+  wall[1][1] = false;
+  while (stack.length) {
+    const [cx, cy] = stack[stack.length - 1];
+    const next = [];
+    for (const d of DIRS) {
+      const nx = cx + d.x * 2, ny = cy + d.y * 2;
+      if (nx > 0 && ny > 0 && nx < n - 1 && ny < n - 1 && wall[ny][nx]) next.push([nx, ny, d]);
+    }
+    if (!next.length) { stack.pop(); continue; }
+    const [nx, ny, d] = next[(rand() * next.length) | 0];
+    wall[cy + d.y][cx + d.x] = false;
+    wall[ny][nx] = false;
+    stack.push([nx, ny]);
+  }
+  return wall;
+}
+
+// Braid loops into the maze without ever bridging a gate: a wall tile may
+// open only when every floor tile it touches lies in the same region (the
+// regions being what the shut gates divide the maze into). Wrong turns then
+// loop back instead of trapping, and each gate still has to be unlocked.
+function braidWithinRegions(wall, n, doors, rand) {
+  const shut = new Set(doors.map(d => key2(d.x, d.y)));
+  const region = new Int32Array(n * n).fill(-1);
+  let regions = 0;
+  for (let y = 1; y < n - 1; y++) for (let x = 1; x < n - 1; x++) {
+    if (wall[y][x] || shut.has(key2(x, y)) || region[y * n + x] !== -1) continue;
+    const { dist } = bfs(wall, n, x, y, shut, null);
+    for (let i = 0; i < n * n; i++) if (dist[i] !== -1) region[i] = regions;
+    regions++;
+  }
+  const cands = [];
+  for (let y = 1; y < n - 1; y++) for (let x = 1; x < n - 1; x++) {
+    if (!wall[y][x]) continue;
+    const around = new Set();
+    for (const d of DIRS) {
+      const nx = x + d.x, ny = y + d.y;
+      if (!wall[ny][nx] && !shut.has(key2(nx, ny))) around.add(region[ny * n + nx]);
+    }
+    if (around.size === 1) cands.push([x, y]);
+  }
+  cands.sort(() => rand() - 0.5);
+  const target = Math.round(n * 0.85);
+  for (let i = 0; i < Math.min(target, cands.length); i++) {
+    const [x, y] = cands[i];
+    wall[y][x] = false;
+  }
+}
+
+// Breadth-first distances over floor tiles; `blocked` is a Set of "x,y" cells
+// treated as walls (locked doors), `extraOpen` a Set treated as floor.
+function bfs(wall, n, sx, sy, blocked, extraOpen) {
+  const dist = new Int32Array(n * n).fill(-1);
+  const prev = new Int32Array(n * n).fill(-1);
+  const q = [sy * n + sx];
+  dist[sy * n + sx] = 0;
+  for (let head = 0; head < q.length; head++) {
+    const cur = q[head], cx = cur % n, cy = (cur / n) | 0;
+    for (const d of DIRS) {
+      const nx = cx + d.x, ny = cy + d.y;
+      if (nx < 0 || ny < 0 || nx >= n || ny >= n) continue;
+      const ni = ny * n + nx;
+      if (dist[ni] !== -1) continue;
+      const k = key2(nx, ny);
+      if (blocked && blocked.has(k)) continue;
+      if (wall[ny][nx] && !(extraOpen && extraOpen.has(k))) continue;
+      dist[ni] = dist[cur] + 1;
+      prev[ni] = cur;
+      q.push(ni);
+    }
+  }
+  return { dist, prev };
+}
+function pathFrom(prev, n, tx, ty) {
+  const out = [];
+  let cur = ty * n + tx;
+  while (cur !== -1) { out.push([cur % n, (cur / n) | 0]); cur = prev[cur]; }
+  return out.reverse();
+}
+
+// ---------- level building: exit, doors, keys, flasks ----------
+// A door must truly gate progress: its tile is a separator, so with the door
+// shut the exit is unreachable, and its key always lies on the near side.
+// Every candidate layout is verified end to end (key, door, key, door, exit)
+// before it is accepted; a layout that fails any check is regenerated.
+function buildLevel(levelIdx, seed) {
+  const def = LEVELS[levelIdx], n = def.n;
+  for (let attempt = 0; attempt < 400; attempt++) {
+    const rand = mulberry32(seed + attempt * 7919 + levelIdx * 104729);
+    const wall = carveMaze(n, rand);
+    const start = { x: 1, y: 1 };
+    const fromStart = bfs(wall, n, start.x, start.y, null, null);
+    // exit: the farthest floor tile, and never a short stroll from the start
+    let exit = null, exitDist = -1;
+    for (let y = 1; y < n - 1; y++) for (let x = 1; x < n - 1; x++) {
+      const d = fromStart.dist[y * n + x];
+      if (d > exitDist) { exitDist = d; exit = { x, y }; }
+    }
+    if (!exit || exitDist < n * 1.2) continue;
+
+    const doors = [], keys = [];
+    let regionFrom = start;                 // near side of the next door
+    let shut = new Set();                   // doors placed so far, kept shut
+    let ok = true;
+    for (let di = 0; di < def.doors && ok; di++) {
+      const reach = bfs(wall, n, regionFrom.x, regionFrom.y, shut, null);
+      const path = pathFrom(reach.prev, n, exit.x, exit.y);
+      // try separator tiles along the route, preferring the middle stretch
+      const lo = Math.floor(path.length * (di === 0 ? 0.35 : 0.3));
+      const hi = Math.ceil(path.length * (di === 0 ? 0.7 : 0.75));
+      let door = null;
+      const order = [];
+      for (let i = lo; i < Math.min(hi, path.length - 2); i++) order.push(i);
+      order.sort(() => rand() - 0.5);
+      for (const i of order) {
+        const [cx, cy] = path[i];
+        if ((cx === start.x && cy === start.y) || (cx === exit.x && cy === exit.y)) continue;
+        const trial = new Set(shut); trial.add(key2(cx, cy));
+        const probe = bfs(wall, n, regionFrom.x, regionFrom.y, trial, null);
+        if (probe.dist[exit.y * n + exit.x] !== -1) continue;   // bypass exists
+        // both sides must be roomy enough to be worth exploring
+        let near = 0;
+        for (const v of probe.dist) if (v !== -1) near++;
+        if (near < n * n * 0.12) continue;
+        door = { x: cx, y: cy, open: false };
+        break;
+      }
+      if (!door) { ok = false; break; }
+      // key on the near side: a far tile of the reachable region, off the
+      // direct route when possible so fetching it is a real detour
+      const nearReach = bfs(wall, n, regionFrom.x, regionFrom.y,
+                            new Set([...shut, key2(door.x, door.y)]), null);
+      const onPath = new Set(path.map(p => key2(p[0], p[1])));
+      let keyTile = null, keyScore = -1e9;
+      for (let y = 1; y < n - 1; y++) for (let x = 1; x < n - 1; x++) {
+        const d = nearReach.dist[y * n + x];
+        if (d < 4) continue;
+        if ((x === exit.x && y === exit.y) || (x === start.x && y === start.y) ||
+            keys.some(k => k.x === x && k.y === y) ||
+            doors.some(dr => dr.x === x && dr.y === y)) continue;
+        // a real detour, but not a marathon: prefer a key a good walk away
+        // from where this region is entered, off the direct route
+        const score = -Math.abs(d - n * 1.55) + (onPath.has(key2(x, y)) ? 0 : n * 0.9) + rand() * 6;
+        if (score > keyScore) { keyScore = score; keyTile = { x, y, taken: false }; }
+      }
+      if (!keyTile) { ok = false; break; }
+      doors.push(door); keys.push(keyTile);
+      shut.add(key2(door.x, door.y));
+      regionFrom = door;                    // next door gates what lies beyond
+    }
+    if (!ok) continue;
+    braidWithinRegions(wall, n, doors, rand);
+
+    // required route: start, then each key and its door in order, then exit.
+    // Oil is budgeted from this length, never from the bare start-to-exit line.
+    const route = [start];
+    for (let i = 0; i < doors.length; i++) { route.push(keys[i]); route.push(doors[i]); }
+    route.push(exit);
+    let routeLen = 0, cursor = start;
+    const opened = new Set();
+    for (let i = 1; i < route.length; i++) {
+      const leg = bfs(wall, n, cursor.x, cursor.y,
+                      new Set(doors.filter(d => !opened.has(key2(d.x, d.y)) &&
+                                                !(d.x === route[i].x && d.y === route[i].y))
+                                   .map(d => key2(d.x, d.y))),
+                      opened);
+      const d = leg.dist[route[i].y * n + route[i].x];
+      if (d === -1) { ok = false; break; }
+      routeLen += d;
+      cursor = route[i];
+      if (doors.some(dr => dr.x === cursor.x && dr.y === cursor.y)) opened.add(key2(cursor.x, cursor.y));
+    }
+    if (!ok || routeLen < n * 1.2) continue;
+
+    // oil flasks in reachable side passages, spread away from the start
+    const flasks = [];
+    const allReach = bfs(wall, n, start.x, start.y, null, null);
+    const flaskCands = [];
+    for (let y = 1; y < n - 1; y++) for (let x = 1; x < n - 1; x++) {
+      const d = allReach.dist[y * n + x];
+      if (d < n * 0.7) continue;
+      if ((x === exit.x && y === exit.y) || doors.some(dr => dr.x === x && dr.y === y) ||
+          keys.some(k => k.x === x && k.y === y)) continue;
+      let open = 0;
+      for (const dd of DIRS) if (!wall[y + dd.y][x + dd.x]) open++;
+      flaskCands.push({ x, y, score: (open === 1 ? 60 : 0) + d + rand() * 30 });
+    }
+    flaskCands.sort((a, b) => b.score - a.score);
+    for (const c of flaskCands) {
+      if (flasks.length >= def.flasks) break;
+      if (flasks.some(f => Math.abs(f.x - c.x) + Math.abs(f.y - c.y) < n * 0.5)) continue;
+      flasks.push({ x: c.x, y: c.y, taken: false });
+    }
+
+    const maxOil = Math.ceil(routeLen * def.oilFactor);
+    return { def, n, wall, start, exit, doors, keys, flasks, routeLen, maxOil,
+             seed: seed + attempt * 7919 };
+  }
+  return null;                              // caller retries with a fresh seed
+}
+
+// ---------- game state ----------
+const cv = document.getElementById("cv");
+const ctx = cv.getContext("2d");
+const W = 1280, H = 720;
+const params = new URLSearchParams(location.search);
+const G = {
+  screen: "title",            // title | play | clear | fail
+  paused: false, muted: false,
+  levelIdx: clamp(parseInt(params.get("level") || "1", 10) - 1 || 0, 0, 2),
+  seed: (parseInt(params.get("seed") || "0", 10) >>> 0) || ((Math.random() * 0x7fffffff) | 0),
+  L: null, px: 1, py: 1, rx: 1, ry: 1, facing: 1,
+  steps: 0, oil: 0, keysHeld: 0, timeMs: 0, started: false,
+  revealed: null, lit: null, moveQueue: [], anim: null, bump: 0, bumpDir: null,
+  msg: "", msgUntil: 0, grade: "", particles: [], walkPhase: 0, lastTs: 0,
+  totalTimeMs: 0, totalSteps: 0,
+};
+function say(text) { G.msg = text; G.msgUntil = performance.now() + 2600; }
+
+function loadLevel(levelIdx, seed) {
+  let L = buildLevel(levelIdx, seed);
+  for (let tries = 0; !L && tries < 60; tries++) {
+    seed = (seed + 1013904223) >>> 0;
+    L = buildLevel(levelIdx, seed);
+  }
+  G.levelIdx = levelIdx; G.seed = seed; G.L = L;
+  G.px = G.rx = L.start.x; G.py = G.ry = L.start.y; G.facing = 1;
+  G.steps = 0; G.oil = L.maxOil; G.keysHeld = 0; G.timeMs = 0; G.started = false;
+  G.moveQueue = []; G.anim = null; G.paused = false; G.particles = []; G.grade = "";
+  G.revealed = new Uint8Array(L.n * L.n);
+  updateLight();
+}
+function doorAt(x, y) { return G.L.doors.find(d => d.x === x && d.y === y) || null; }
+function passable(x, y) {
+  const L = G.L;
+  if (x < 0 || y < 0 || x >= L.n || y >= L.n || L.wall[y][x]) return false;
+  const d = doorAt(x, y);
+  return !d || d.open || G.keysHeld > 0;
+}
+
+// Lantern light: flood outward through floor only, so light never leaks
+// through a wall. Lit floor and the walls facing it stay on the map forever.
+function updateLight() {
+  const L = G.L, n = L.n;
+  const lit = new Float32Array(n * n);
+  const seen = new Float32Array(n * n).fill(1e9);
+  const q = [[G.px, G.py, 0]];
+  seen[G.py * n + G.px] = 0;
+  while (q.length) {
+    let bi = 0;
+    for (let i = 1; i < q.length; i++) if (q[i][2] < q[bi][2]) bi = i;
+    const [x, y, cost] = q.splice(bi, 1)[0];
+    if (cost > seen[y * n + x] + 1e-6) continue;
+    lit[y * n + x] = Math.max(lit[y * n + x], 1 - cost / (LIGHT_RADIUS + 0.6));
+    G.revealed[y * n + x] = 1;
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+      if (!dx && !dy) continue;
+      const nx = x + dx, ny = y + dy;
+      if (nx < 0 || ny < 0 || nx >= n || ny >= n) continue;
+      const step = (dx && dy) ? Math.SQRT2 : 1;
+      const nc = cost + step;
+      if (nc > LIGHT_RADIUS) continue;
+      if (L.wall[ny][nx]) {                 // wall face catches the light
+        if (dx === 0 || dy === 0) {
+          G.revealed[ny * n + nx] = 1;
+          lit[ny * n + nx] = Math.max(lit[ny * n + nx], (1 - nc / (LIGHT_RADIUS + 0.6)) * 0.9);
+        }
+        continue;
+      }
+      if (nc < seen[ny * n + nx] - 1e-6) { seen[ny * n + nx] = nc; q.push([nx, ny, nc]); }
+    }
+  }
+  G.lit = lit;
+}
+
+// ---------- sound: everything synthesized, nothing loaded ----------
+const Audio8 = {
+  ac: null, master: null,
+  unlock() {
+    if (this.ac) { if (this.ac.state === "suspended") this.ac.resume(); return; }
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    this.ac = new AC();
+    this.master = this.ac.createGain();
+    this.master.gain.value = G.muted ? 0 : 0.5;
+    this.master.connect(this.ac.destination);
+    this.wind();
+  },
+  tone(freq, dur, type, vol, slideTo, delay) {
+    if (!this.ac) return;
+    const t0 = this.ac.currentTime + (delay || 0);
+    const o = this.ac.createOscillator(), g = this.ac.createGain();
+    o.type = type || "sine";
+    o.frequency.setValueAtTime(freq, t0);
+    if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, t0 + dur);
+    g.gain.setValueAtTime(0, t0);
+    g.gain.linearRampToValueAtTime(vol || 0.15, t0 + 0.012);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    o.connect(g); g.connect(this.master);
+    o.start(t0); o.stop(t0 + dur + 0.05);
+  },
+  noise(dur, vol, freq, delay) {
+    if (!this.ac) return;
+    const t0 = this.ac.currentTime + (delay || 0);
+    const len = Math.max(1, (this.ac.sampleRate * dur) | 0);
+    const buf = this.ac.createBuffer(1, len, this.ac.sampleRate);
+    const ch = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) ch[i] = (Math.random() * 2 - 1) * (1 - i / len);
+    const src = this.ac.createBufferSource(); src.buffer = buf;
+    const f = this.ac.createBiquadFilter(); f.type = "lowpass"; f.frequency.value = freq || 800;
+    const g = this.ac.createGain(); g.gain.value = vol || 0.1;
+    src.connect(f); f.connect(g); g.connect(this.master);
+    src.start(t0);
+  },
+  wind() {                                  // a low night-wind bed under play
+    const len = this.ac.sampleRate * 3;
+    const buf = this.ac.createBuffer(1, len, this.ac.sampleRate);
+    const ch = buf.getChannelData(0);
+    let v = 0;
+    for (let i = 0; i < len; i++) { v = v * 0.98 + (Math.random() * 2 - 1) * 0.02; ch[i] = v * 3; }
+    const src = this.ac.createBufferSource(); src.buffer = buf; src.loop = true;
+    const f = this.ac.createBiquadFilter(); f.type = "lowpass"; f.frequency.value = 320;
+    const g = this.ac.createGain(); g.gain.value = 0.05;
+    const lfo = this.ac.createOscillator(); lfo.frequency.value = 0.07;
+    const lfoG = this.ac.createGain(); lfoG.gain.value = 0.025;
+    lfo.connect(lfoG); lfoG.connect(g.gain);
+    src.connect(f); f.connect(g); g.connect(this.master);
+    src.start(); lfo.start();
+  },
+  step() { this.noise(0.05, 0.05, 500); },
+  bump() { this.tone(90, 0.12, "triangle", 0.16, 55); this.noise(0.06, 0.06, 300); },
+  key() { this.tone(1320, 0.16, "sine", 0.14); this.tone(1980, 0.24, "sine", 0.1, null, 0.07); },
+  door() { this.noise(0.45, 0.12, 240); this.tone(140, 0.4, "sawtooth", 0.03, 80); this.tone(880, 0.12, "sine", 0.08, null, 0.3); },
+  flask() { this.tone(420, 0.18, "sine", 0.12, 760); this.tone(640, 0.2, "sine", 0.08, 980, 0.09); },
+  clear() { [523, 659, 784, 1047].forEach((f, i) => this.tone(f, 0.42, "triangle", 0.16, null, i * 0.13)); },
+  fail() { this.tone(330, 0.7, "triangle", 0.14, 110); this.noise(0.5, 0.05, 200); },
+};
+
+// ---------- movement ----------
+function burst(x, y, color, count) {
+  for (let i = 0; i < count; i++) {
+    const a = Math.random() * Math.PI * 2, sp = 0.4 + Math.random() * 1.4;
+    G.particles.push({ x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 0.8,
+                       life: 0, ttl: 0.5 + Math.random() * 0.6, color, r: 2 + Math.random() * 3 });
+  }
+}
+function tryStep(dx, dy) {
+  if (G.screen !== "play" || G.paused || G.anim) return false;
+  const nx = G.px + dx, ny = G.py + dy;
+  if (dx) G.facing = dx;
+  if (!passable(nx, ny)) {
+    const d = doorAt(nx, ny);
+    G.bump = 1; G.bumpDir = { x: dx, y: dy };
+    Audio8.bump();
+    if (d && !d.open) say("Locked. It wants a brass key.");
+    return false;
+  }
+  G.anim = { fx: G.px, fy: G.py, tx: nx, ty: ny, t: 0, dur: 0.115 };
+  G.px = nx; G.py = ny;
+  G.steps++; G.oil--; G.started = true;
+  Audio8.step();
+  updateLight();
+  onEnterTile(nx, ny);
+  return true;
+}
+function onEnterTile(x, y) {
+  const L = G.L;
+  const d = doorAt(x, y);
+  if (d && !d.open) {
+    d.open = true; G.keysHeld--;
+    Audio8.door(); burst(x + 0.5, y + 0.5, "#ffd98a", 16);
+    say("The key turns. The gate swings open.");
+  }
+  for (const k of L.keys) if (!k.taken && k.x === x && k.y === y) {
+    k.taken = true; G.keysHeld++;
+    Audio8.key(); burst(x + 0.5, y + 0.5, "#ffe27a", 18);
+    say("Picked up a brass key.");
+  }
+  for (const f of L.flasks) if (!f.taken && f.x === x && f.y === y) {
+    f.taken = true;
+    const gain = Math.round(L.maxOil * 0.3);
+    G.oil = Math.min(L.maxOil, G.oil + gain);
+    Audio8.flask(); burst(x + 0.5, y + 0.5, "#ffb347", 16);
+    say("Lamp oil +" + gain + ". The flame stands taller.");
+  }
+  if (x === L.exit.x && y === L.exit.y) { finishLevel(); return; }
+  if (G.oil <= 0) {
+    G.oil = 0; G.screen = "fail"; G.moveQueue = [];
+    Audio8.fail();
+  }
+}
+function finishLevel() {
+  const L = G.L;
+  G.revealed.fill(1);                       // the whole map lights for the tally
+  const ratio = G.steps / L.routeLen;
+  G.grade = (ratio <= 1.3 && G.oil >= L.maxOil * 0.15) ? "S" : ratio <= 1.8 ? "A" : "B";
+  G.totalTimeMs += G.timeMs; G.totalSteps += G.steps;
+  G.screen = "clear"; G.moveQueue = [];
+  Audio8.clear();
+  burst(L.exit.x + 0.5, L.exit.y + 0.5, "#ffe9a8", 42);
+}
+// Click-to-walk: pathfind over tiles the lantern has already lit, so the
+// mouse can never route through unexplored dark. Each tile still costs a
+// step and a drop of oil, exactly like walking it by hand.
+function queuePathTo(tx, ty) {
+  const L = G.L, n = L.n;
+  if (tx < 0 || ty < 0 || tx >= n || ty >= n || L.wall[ty][tx]) return;
+  if (!G.revealed[ty * n + tx]) { say("Too dark to plan a route there."); return; }
+  const shutDoors = new Set(L.doors.filter(d => !d.open).map(d => key2(d.x, d.y)));
+  if (G.keysHeld > 0) shutDoors.delete(key2(tx, ty));
+  const { dist, prev } = bfs(L.wall, n, G.px, G.py, shutDoors, null);
+  // the route may only cross lit tiles (the target door itself excepted)
+  const path = dist[ty * n + tx] === -1 ? null : pathFrom(prev, n, tx, ty);
+  if (!path || path.some(([x, y]) => !G.revealed[y * n + x])) {
+    say("No lit path leads there yet.");
+    return;
+  }
+  G.moveQueue = [];
+  for (let i = 1; i < path.length; i++)
+    G.moveQueue.push({ x: path[i][0] - path[i - 1][0], y: path[i][1] - path[i - 1][1] });
+}
+
+// ---------- input ----------
+const held = [];
+function pressDir(dx, dy) {
+  if (G.screen !== "play") return;
+  G.moveQueue = [];
+  if (G.anim) { G.moveQueue.push({ x: dx, y: dy }); return; }
+  tryStep(dx, dy);
+}
+const KEYMAP = { ArrowRight: [1, 0], ArrowLeft: [-1, 0], ArrowDown: [0, 1], ArrowUp: [0, -1],
+                 d: [1, 0], a: [-1, 0], s: [0, 1], w: [0, -1],
+                 D: [1, 0], A: [-1, 0], S: [0, 1], W: [0, -1] };
+window.addEventListener("keydown", e => {
+  const k = e.key;
+  if (KEYMAP[k]) {
+    e.preventDefault();
+    Audio8.unlock();
+    if (!held.some(h => h.k === k)) held.push({ k, x: KEYMAP[k][0], y: KEYMAP[k][1] });
+    pressDir(KEYMAP[k][0], KEYMAP[k][1]);
+    return;
+  }
+  if (k === " " || k === "Enter") {
+    e.preventDefault(); Audio8.unlock(); primaryAction();
+  } else if (k === "p" || k === "P" || k === "Escape") {
+    if (G.screen === "play") G.paused = !G.paused;
+  } else if (k === "m" || k === "M") {
+    G.muted = !G.muted;
+    if (Audio8.master) Audio8.master.gain.value = G.muted ? 0 : 0.5;
+    say(G.muted ? "Sound off." : "Sound on.");
+  } else if (k === "r" || k === "R") {
+    if (G.screen === "play" || G.screen === "fail" || G.screen === "clear") {
+      loadLevel(G.levelIdx, G.seed); G.screen = "play";
+      say("Same maze, fresh lantern. Seed " + G.seed + ".");
+    }
+  } else if (k === "n" || k === "N") {
+    loadLevel(G.levelIdx, (Math.random() * 0x7fffffff) | 0); G.screen = "play";
+    say("A new maze. Seed " + G.seed + ".");
+  }
+});
+window.addEventListener("keyup", e => {
+  const i = held.findIndex(h => h.k === e.key);
+  if (i >= 0) held.splice(i, 1);
+});
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden && G.screen === "play") G.paused = true;
+});
+window.addEventListener("blur", () => { if (G.screen === "play") G.paused = true; });
+
+// buttons are canvas regions, rebuilt each frame by the draw code
+let buttons = [];
+function primaryAction() {
+  if (G.screen === "title") {
+    loadLevel(G.levelIdx, G.seed);          // title backdrop was fully lit
+    G.screen = "play"; say("Find the lighthouse. Mind the oil.");
+  }
+  else if (G.screen === "clear") nextLevel();
+  else if (G.screen === "fail") { loadLevel(G.levelIdx, G.seed); G.screen = "play"; }
+}
+function nextLevel() {
+  if (G.levelIdx < LEVELS.length - 1) {
+    loadLevel(G.levelIdx + 1, G.seed + 1); G.screen = "play";
+    say("Level " + (G.levelIdx + 1) + ": " + G.L.def.name + ".");
+  } else {
+    G.totalTimeMs = 0; G.totalSteps = 0;
+    loadLevel(0, (Math.random() * 0x7fffffff) | 0); G.screen = "title";
+  }
+}
+function canvasPos(e) {
+  const r = cv.getBoundingClientRect();
+  return { x: (e.clientX - r.left) * W / r.width, y: (e.clientY - r.top) * H / r.height };
+}
+cv.addEventListener("pointerdown", e => {
+  Audio8.unlock(); cv.focus();
+  const p = canvasPos(e);
+  for (const b of buttons) {
+    if (p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y && p.y <= b.y + b.h) { b.fn(); return; }
+  }
+  if (G.screen !== "play" || G.paused) return;
+  const t = tileAtPixel(p.x, p.y);
+  if (t) queuePathTo(t.x, t.y);
+});
+let hoverTile = null;
+cv.addEventListener("pointermove", e => {
+  const p = canvasPos(e);
+  hoverTile = G.screen === "play" ? tileAtPixel(p.x, p.y) : null;
+});
+
+// ---------- rendering ----------
+const MAZE_X = 30, MAZE_Y = 40, MAZE_S = 640;
+const PANEL_X = 706, PANEL_W = 544;
+function tileSize() { return MAZE_S / G.L.n; }
+function tileAtPixel(x, y) {
+  const t = tileSize();
+  const tx = Math.floor((x - MAZE_X) / t), ty = Math.floor((y - MAZE_Y) / t);
+  return (tx >= 0 && ty >= 0 && tx < G.L.n && ty < G.L.n) ? { x: tx, y: ty } : null;
+}
+function rr(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+function fmtTime(ms) {
+  const s = Math.floor(ms / 1000);
+  return String(Math.floor(s / 60)).padStart(2, "0") + ":" + String(s % 60).padStart(2, "0");
+}
+
+function drawBackground(now) {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, "#0a1026"); g.addColorStop(0.55, "#070b18"); g.addColorStop(1, "#04060e");
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  for (let i = 0; i < 90; i++) {            // faint fixed stars
+    const sx = hash2(i, 7, 3) * W, sy = hash2(i, 13, 5) * H;
+    ctx.globalAlpha = 0.12 + 0.25 * (0.5 + 0.5 * Math.sin(now / 900 + i));
+    ctx.fillStyle = "#cdd8ff";
+    ctx.fillRect(sx, sy, 1.6, 1.6);
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawMaze(now) {
+  const L = G.L, n = L.n, t = tileSize();
+  // frame + the dark itself
+  ctx.save();
+  rr(MAZE_X - 8, MAZE_Y - 8, MAZE_S + 16, MAZE_S + 16, 12);
+  ctx.fillStyle = "#101736"; ctx.fill();
+  ctx.strokeStyle = "#2a3768"; ctx.lineWidth = 2; ctx.stroke();
+  ctx.beginPath(); ctx.rect(MAZE_X, MAZE_Y, MAZE_S, MAZE_S); ctx.clip();
+  ctx.fillStyle = "#05070f"; ctx.fillRect(MAZE_X, MAZE_Y, MAZE_S, MAZE_S);
+
+  for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) {
+    if (!G.revealed[y * n + x]) continue;
+    const px = MAZE_X + x * t, py = MAZE_Y + y * t;
+    if (L.wall[y][x]) drawWallTile(x, y, px, py, t);
+    else drawFloorTile(x, y, px, py, t);
+  }
+  // hover marker on a lit tile the mouse could walk to
+  if (hoverTile && G.screen === "play" && G.revealed[hoverTile.y * n + hoverTile.x] &&
+      !L.wall[hoverTile.y][hoverTile.x]) {
+    ctx.strokeStyle = "rgba(255,217,138,.85)"; ctx.lineWidth = 2;
+    rr(MAZE_X + hoverTile.x * t + 2, MAZE_Y + hoverTile.y * t + 2, t - 4, t - 4, 5); ctx.stroke();
+  }
+  for (const f of L.flasks) if (!f.taken && G.revealed[f.y * n + f.x]) drawFlask(f, t, now);
+  for (const k of L.keys) if (!k.taken && G.revealed[k.y * n + k.x]) drawKey(k.x, k.y, t, now, 1);
+  for (const d of L.doors) if (G.revealed[d.y * n + d.x]) drawDoor(d, t);
+  drawExit(t, now);                          // pillar first: it pierces the fog
+  drawKeeper(t, now);
+
+  // memory dimming: explored but outside the lantern's reach sits in gloom
+  for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) {
+    if (!G.revealed[y * n + x]) continue;
+    const lit = G.lit[y * n + x];
+    if (lit >= 0.98) continue;
+    ctx.fillStyle = "rgba(4,6,16," + (0.36 * (1 - lit)).toFixed(3) + ")";
+    ctx.fillRect(MAZE_X + x * t, MAZE_Y + y * t, t + 0.5, t + 0.5);
+  }
+  // warm lantern glow, flickering a little, weaker as the oil runs low
+  const cx = MAZE_X + (G.rx + 0.5) * t, cy = MAZE_Y + (G.ry + 0.5) * t;
+  const oilFrac = G.oil / L.maxOil;
+  const flick = 1 + Math.sin(now / 130) * 0.02 + Math.sin(now / 47) * 0.012;
+  const R = t * (LIGHT_RADIUS + 0.9) * flick * (0.72 + 0.28 * Math.min(1, oilFrac * 3));
+  const glow = ctx.createRadialGradient(cx, cy, t * 0.2, cx, cy, R);
+  glow.addColorStop(0, "rgba(255,196,96,.34)");
+  glow.addColorStop(0.55, "rgba(255,160,60,.14)");
+  glow.addColorStop(1, "rgba(255,140,40,0)");
+  ctx.fillStyle = glow;
+  ctx.fillRect(cx - R, cy - R, R * 2, R * 2);
+  drawExitPillar(t, now);                    // pillar over the gloom, always findable
+  drawParticles(t);
+  ctx.restore();
+}
+
+function drawFloorTile(x, y, px, py, t) {
+  const h = hash2(x, y, G.seed);
+  const base = (x + y) % 2 === 0 ? "#2f3b5e" : "#2a3454";
+  ctx.fillStyle = base;
+  ctx.fillRect(px, py, t + 0.5, t + 0.5);
+  ctx.strokeStyle = "rgba(10,14,30,.55)"; ctx.lineWidth = 1;
+  ctx.strokeRect(px + 0.5, py + 0.5, t - 1, t - 1);
+  if (h > 0.72) {                            // a worn crack in the flagstone
+    ctx.strokeStyle = "rgba(12,16,34,.7)";
+    ctx.beginPath();
+    ctx.moveTo(px + t * (0.2 + h * 0.3), py + t * 0.15);
+    ctx.lineTo(px + t * 0.5, py + t * 0.5);
+    ctx.lineTo(px + t * (0.45 + h * 0.35), py + t * 0.85);
+    ctx.stroke();
+  }
+  if (h < 0.16) {                            // moss creeping between stones
+    ctx.fillStyle = "rgba(74,124,82,.5)";
+    ctx.beginPath();
+    ctx.arc(px + t * (0.25 + h * 2), py + t * 0.78, t * 0.1, 0, 7);
+    ctx.arc(px + t * 0.72, py + t * (0.3 + h), t * 0.07, 0, 7);
+    ctx.fill();
+  }
+}
+function drawWallTile(x, y, px, py, t) {
+  const L = G.L;
+  const belowOpen = y + 1 < L.n && !L.wall[y + 1][x];
+  ctx.fillStyle = "#4a5a8c";
+  ctx.fillRect(px, py, t + 0.5, t + 0.5);
+  ctx.fillStyle = "#5d6fa8";                 // lit top face
+  ctx.fillRect(px, py, t + 0.5, t * 0.34);
+  ctx.fillStyle = "rgba(255,214,150,.10)";
+  ctx.fillRect(px, py, t + 0.5, 2);
+  // brick seams, offset per row
+  ctx.strokeStyle = "rgba(16,22,44,.65)"; ctx.lineWidth = 1;
+  const off = (y % 2) * t * 0.5;
+  ctx.beginPath();
+  ctx.moveTo(px, py + t * 0.34); ctx.lineTo(px + t, py + t * 0.34);
+  ctx.moveTo(px, py + t * 0.67); ctx.lineTo(px + t, py + t * 0.67);
+  for (let i = 0; i < 3; i++) {
+    const bx = px + ((off + i * t * 0.5) % t);
+    ctx.moveTo(bx, py + t * 0.34); ctx.lineTo(bx, py + t * 0.67);
+    const bx2 = px + ((off + t * 0.25 + i * t * 0.5) % t);
+    ctx.moveTo(bx2, py + t * 0.67); ctx.lineTo(bx2, py + t);
+  }
+  ctx.stroke();
+  if (belowOpen) {                           // shadow the wall throws on the path
+    ctx.fillStyle = "rgba(3,5,12,.45)";
+    ctx.fillRect(px, py + t - 3, t + 0.5, 3);
+  }
+  if (hash2(x, y, G.seed + 9) > 0.8) {       // moss on the bricks
+    ctx.fillStyle = "rgba(84,140,92,.55)";
+    ctx.beginPath();
+    ctx.arc(px + t * 0.3, py + t * 0.55, t * 0.09, 0, 7);
+    ctx.arc(px + t * 0.42, py + t * 0.62, t * 0.06, 0, 7);
+    ctx.fill();
+  }
+}
+
+function drawKeeper(t, now) {
+  let ox = 0, oy = 0;
+  if (G.bump > 0 && G.bumpDir) {             // the little shudder of a wall met
+    const s = Math.sin(G.bump * Math.PI) * t * 0.09;
+    ox = G.bumpDir.x * s; oy = G.bumpDir.y * s;
+  }
+  const cx = MAZE_X + (G.rx + 0.5) * t + ox;
+  const cy = MAZE_Y + (G.ry + 0.5) * t + oy;
+  const bob = G.anim ? Math.abs(Math.sin(G.walkPhase)) * t * 0.05 : Math.sin(now / 620) * t * 0.015;
+  const u = t / 40;                          // unit, so the keeper scales with tiles
+  ctx.save();
+  ctx.translate(cx, cy - bob);
+  ctx.fillStyle = "rgba(0,0,0,.4)";          // ground shadow
+  ctx.beginPath(); ctx.ellipse(0, t * 0.4 + bob, t * 0.3, t * 0.1, 0, 0, 7); ctx.fill();
+  const sway = G.anim ? Math.sin(G.walkPhase) * 2.4 * u : 0;
+  // cloak
+  const cloak = ctx.createLinearGradient(0, -16 * u, 0, 17 * u);
+  cloak.addColorStop(0, "#2e6f73"); cloak.addColorStop(1, "#173d4a");
+  ctx.fillStyle = cloak;
+  ctx.beginPath();
+  ctx.moveTo(0, -15 * u);
+  ctx.quadraticCurveTo(11 * u, -12 * u, 12 * u + sway, 8 * u);
+  ctx.quadraticCurveTo(12 * u + sway, 16 * u, 6 * u + sway, 16.5 * u);
+  ctx.lineTo(-7 * u + sway, 16.5 * u);
+  ctx.quadraticCurveTo(-12 * u + sway, 15 * u, -11 * u, 6 * u);
+  ctx.quadraticCurveTo(-10 * u, -11 * u, 0, -15 * u);
+  ctx.fill();
+  ctx.strokeStyle = "rgba(255,205,130,.35)"; ctx.lineWidth = 1.4 * u;   // lantern rim light
+  ctx.beginPath();
+  ctx.moveTo(4 * u, -14 * u);
+  ctx.quadraticCurveTo(11 * u, -10 * u, 12 * u + sway, 8 * u);
+  ctx.stroke();
+  // hood and shadowed face
+  ctx.fillStyle = "#24565c";
+  ctx.beginPath(); ctx.arc(0, -11 * u, 7.5 * u, 0, 7); ctx.fill();
+  ctx.fillStyle = "#0d1626";
+  ctx.beginPath(); ctx.arc(G.facing * 1.6 * u, -10.5 * u, 5 * u, 0, 7); ctx.fill();
+  ctx.fillStyle = "#ffd9a0";                 // eyes catching the flame
+  ctx.beginPath();
+  ctx.arc(G.facing * 1.6 * u - 1.8 * u, -10.8 * u, 0.85 * u, 0, 7);
+  ctx.arc(G.facing * 1.6 * u + 1.8 * u, -10.8 * u, 0.85 * u, 0, 7);
+  ctx.fill();
+  // scarf
+  ctx.fillStyle = "#c8543f";
+  rr(-5.5 * u, -5.5 * u, 11 * u, 3.4 * u, 1.6 * u); ctx.fill();
+  // arm and swinging lantern
+  const lx = G.facing * 13 * u, ly = 2 * u + (G.anim ? Math.sin(G.walkPhase + 1.2) * 1.8 * u : Math.sin(now / 700) * 0.8 * u);
+  ctx.strokeStyle = "#1d4a52"; ctx.lineWidth = 3.4 * u; ctx.lineCap = "round";
+  ctx.beginPath(); ctx.moveTo(G.facing * 6 * u, -2 * u); ctx.lineTo(lx, ly - 5 * u); ctx.stroke();
+  const halo = ctx.createRadialGradient(lx, ly, 1, lx, ly, 15 * u);
+  halo.addColorStop(0, "rgba(255,214,130,.85)"); halo.addColorStop(1, "rgba(255,170,60,0)");
+  ctx.fillStyle = halo;
+  ctx.beginPath(); ctx.arc(lx, ly, 15 * u, 0, 7); ctx.fill();
+  ctx.strokeStyle = "#2b2118"; ctx.lineWidth = 1.6 * u;
+  rr(lx - 3.6 * u, ly - 5 * u, 7.2 * u, 9.5 * u, 1.6 * u);
+  ctx.fillStyle = "rgba(255,190,90,.28)"; ctx.fill(); ctx.stroke();
+  ctx.fillStyle = "#ffca6a";                 // flame
+  ctx.beginPath();
+  ctx.ellipse(lx, ly + 0.6 * u, 1.9 * u, 3.1 * u + Math.sin(now / 90) * 0.35 * u, 0, 0, 7);
+  ctx.fill();
+  ctx.fillStyle = "#fff3cf";
+  ctx.beginPath(); ctx.ellipse(lx, ly + 1.4 * u, 0.9 * u, 1.6 * u, 0, 0, 7); ctx.fill();
+  ctx.restore();
+}
+
+function drawExit(t, now) {
+  const L = G.L, ex = L.exit;
+  if (!G.revealed[ex.y * L.n + ex.x]) return;
+  const cx = MAZE_X + (ex.x + 0.5) * t, base = MAZE_Y + (ex.y + 0.92) * t;
+  const u = t / 40;
+  ctx.save();
+  ctx.translate(cx, base);
+  ctx.fillStyle = "rgba(0,0,0,.4)";
+  ctx.beginPath(); ctx.ellipse(0, 0, 12 * u, 3.4 * u, 0, 0, 7); ctx.fill();
+  // striped tower
+  for (let i = 0; i < 4; i++) {
+    ctx.fillStyle = i % 2 ? "#b8452f" : "#e8e0cc";
+    const w0 = (10 - i * 1.1) * u, w1 = (10 - (i + 1) * 1.1) * u;
+    ctx.beginPath();
+    ctx.moveTo(-w0, -i * 8 * u); ctx.lineTo(w0, -i * 8 * u);
+    ctx.lineTo(w1, -(i + 1) * 8 * u); ctx.lineTo(-w1, -(i + 1) * 8 * u);
+    ctx.closePath(); ctx.fill();
+  }
+  ctx.fillStyle = "#22304f";                 // door
+  rr(-2.6 * u, -7 * u, 5.2 * u, 7 * u, 2.4 * u); ctx.fill();
+  ctx.fillStyle = "#ffd98a";
+  ctx.beginPath(); ctx.arc(1.4 * u, -3.4 * u, 0.8 * u, 0, 7); ctx.fill();
+  // lamp room
+  ctx.fillStyle = "#2b2118";
+  rr(-5.4 * u, -39 * u, 10.8 * u, 8 * u, 1.5 * u); ctx.fill();
+  const lamp = ctx.createRadialGradient(0, -35 * u, 1, 0, -35 * u, 9 * u);
+  lamp.addColorStop(0, "#fff6d8"); lamp.addColorStop(0.5, "#ffd98a"); lamp.addColorStop(1, "rgba(255,180,70,0)");
+  ctx.fillStyle = lamp;
+  ctx.beginPath(); ctx.arc(0, -35 * u, 9 * u, 0, 7); ctx.fill();
+  ctx.fillStyle = "#fff3cf";
+  ctx.beginPath(); ctx.arc(0, -35 * u, 3.2 * u, 0, 7); ctx.fill();
+  ctx.fillStyle = "#8c3524";                 // cap
+  ctx.beginPath();
+  ctx.moveTo(-6.6 * u, -39 * u); ctx.lineTo(0, -46 * u); ctx.lineTo(6.6 * u, -39 * u);
+  ctx.closePath(); ctx.fill();
+  ctx.restore();
+}
+// The lighthouse beam stands over the fog: faint from anywhere, so the way
+// out is always marked, but the tower itself only shows near at hand.
+function drawExitPillar(t, now) {
+  const L = G.L, ex = L.exit;
+  const cx = MAZE_X + (ex.x + 0.5) * t;
+  const topY = MAZE_Y, lampY = MAZE_Y + (ex.y + 0.1) * t;
+  const pulse = 0.75 + 0.25 * Math.sin(now / 800);
+  const g = ctx.createLinearGradient(0, topY, 0, lampY + t);
+  g.addColorStop(0, "rgba(255,224,150,0)");
+  g.addColorStop(0.75, "rgba(255,224,150," + (0.16 * pulse).toFixed(3) + ")");
+  g.addColorStop(1, "rgba(255,230,170," + (0.34 * pulse).toFixed(3) + ")");
+  ctx.fillStyle = g;
+  ctx.beginPath();
+  ctx.moveTo(cx - t * 0.1, lampY);
+  ctx.lineTo(cx - t * 0.55, topY);
+  ctx.lineTo(cx + t * 0.55, topY);
+  ctx.lineTo(cx + t * 0.1, lampY);
+  ctx.closePath(); ctx.fill();
+  const halo = ctx.createRadialGradient(cx, lampY, 1, cx, lampY, t * 0.9);
+  halo.addColorStop(0, "rgba(255,236,180," + (0.5 * pulse).toFixed(3) + ")");
+  halo.addColorStop(1, "rgba(255,210,110,0)");
+  ctx.fillStyle = halo;
+  ctx.beginPath(); ctx.arc(cx, lampY, t * 0.9, 0, 7); ctx.fill();
+  // a small pennant of light marks the tile even at thumbnail size
+  ctx.fillStyle = "rgba(255,230,160,.95)";
+  ctx.beginPath();
+  ctx.moveTo(cx, lampY - t * 0.34);
+  ctx.lineTo(cx + t * 0.17, lampY - t * 0.12);
+  ctx.lineTo(cx - t * 0.17, lampY - t * 0.12);
+  ctx.closePath(); ctx.fill();
+}
+
+function drawKey(x, y, t, now, scale) {
+  const cx = MAZE_X + (x + 0.5) * t, cy = MAZE_Y + (y + 0.5) * t + Math.sin(now / 420 + x) * t * 0.05;
+  const u = t / 40 * scale;
+  const halo = ctx.createRadialGradient(cx, cy, 1, cx, cy, 13 * u);
+  halo.addColorStop(0, "rgba(255,226,122,.5)"); halo.addColorStop(1, "rgba(255,210,90,0)");
+  ctx.fillStyle = halo;
+  ctx.beginPath(); ctx.arc(cx, cy, 13 * u, 0, 7); ctx.fill();
+  ctx.save();
+  ctx.translate(cx, cy); ctx.rotate(-0.6);
+  ctx.strokeStyle = "#f2c14e"; ctx.lineWidth = 3 * u; ctx.lineCap = "round";
+  ctx.beginPath(); ctx.arc(-6 * u, 0, 4.6 * u, 0, 7); ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(-1.6 * u, 0); ctx.lineTo(10 * u, 0);
+  ctx.moveTo(6.5 * u, 0); ctx.lineTo(6.5 * u, 4.6 * u);
+  ctx.moveTo(10 * u, 0); ctx.lineTo(10 * u, 5.6 * u);
+  ctx.stroke();
+  ctx.strokeStyle = "#ffe9a8"; ctx.lineWidth = 1.2 * u;
+  ctx.beginPath(); ctx.arc(-6 * u, 0, 4.6 * u, -2.4, -0.9); ctx.stroke();
+  ctx.restore();
+}
+function drawDoor(d, t) {
+  const px = MAZE_X + d.x * t, py = MAZE_Y + d.y * t, u = t / 40;
+  ctx.save();
+  ctx.translate(px, py);
+  if (d.open) {                              // swung wide, harmless now
+    ctx.fillStyle = "rgba(90,60,34,.85)";
+    rr(1 * u, 2 * u, 6 * u, t - 4 * u, 2 * u); ctx.fill();
+    ctx.fillStyle = "rgba(90,60,34,.85)";
+    rr(t - 7 * u, 2 * u, 6 * u, t - 4 * u, 2 * u); ctx.fill();
+    ctx.restore(); return;
+  }
+  ctx.fillStyle = "#4a3220";                 // oak planks
+  ctx.fillRect(1.5 * u, 1.5 * u, t - 3 * u, t - 3 * u);
+  ctx.strokeStyle = "rgba(24,14,6,.8)"; ctx.lineWidth = 1.2 * u;
+  for (let i = 1; i < 4; i++) {
+    ctx.beginPath();
+    ctx.moveTo(t * i / 4, 2 * u); ctx.lineTo(t * i / 4, t - 2 * u);
+    ctx.stroke();
+  }
+  ctx.fillStyle = "#23262e";                 // iron bands and studs
+  ctx.fillRect(1.5 * u, t * 0.2, t - 3 * u, 4.4 * u);
+  ctx.fillRect(1.5 * u, t * 0.72, t - 3 * u, 4.4 * u);
+  ctx.fillStyle = "#9aa3b5";
+  for (const yy of [t * 0.2 + 2.2 * u, t * 0.72 + 2.2 * u])
+    for (let i = 0; i < 4; i++) {
+      ctx.beginPath(); ctx.arc(t * (0.16 + i * 0.23), yy, 1.3 * u, 0, 7); ctx.fill();
+    }
+  // brass lock plate with a keyhole that glints
+  ctx.fillStyle = "#c99b3f";
+  ctx.beginPath(); ctx.arc(t / 2, t / 2, 6.4 * u, 0, 7); ctx.fill();
+  ctx.strokeStyle = "#7d5c1c"; ctx.lineWidth = 1.4 * u; ctx.stroke();
+  ctx.fillStyle = "#241a08";
+  ctx.beginPath(); ctx.arc(t / 2, t / 2 - 1.6 * u, 2.2 * u, 0, 7); ctx.fill();
+  ctx.beginPath();
+  ctx.moveTo(t / 2 - 1.5 * u, t / 2 + 4.4 * u);
+  ctx.lineTo(t / 2 + 1.5 * u, t / 2 + 4.4 * u);
+  ctx.lineTo(t / 2, t / 2 - 0.6 * u);
+  ctx.closePath(); ctx.fill();
+  ctx.restore();
+}
+function drawFlask(f, t, now) {
+  const cx = MAZE_X + (f.x + 0.5) * t, cy = MAZE_Y + (f.y + 0.56) * t + Math.sin(now / 500 + f.y) * t * 0.04;
+  const u = t / 40;
+  const halo = ctx.createRadialGradient(cx, cy, 1, cx, cy, 12 * u);
+  halo.addColorStop(0, "rgba(255,179,71,.45)"); halo.addColorStop(1, "rgba(255,160,60,0)");
+  ctx.fillStyle = halo;
+  ctx.beginPath(); ctx.arc(cx, cy, 12 * u, 0, 7); ctx.fill();
+  ctx.save(); ctx.translate(cx, cy);
+  ctx.fillStyle = "#8a4d16";                 // cork
+  rr(-2 * u, -11 * u, 4 * u, 4.5 * u, 1.2 * u); ctx.fill();
+  const glass = ctx.createLinearGradient(0, -8 * u, 0, 10 * u);
+  glass.addColorStop(0, "#d98a2b"); glass.addColorStop(1, "#9c5410");
+  ctx.fillStyle = glass;                     // round oil flask
+  ctx.beginPath();
+  ctx.moveTo(-2.2 * u, -7 * u);
+  ctx.quadraticCurveTo(-8 * u, -2 * u, -7.6 * u, 4 * u);
+  ctx.quadraticCurveTo(-7 * u, 10 * u, 0, 10 * u);
+  ctx.quadraticCurveTo(7 * u, 10 * u, 7.6 * u, 4 * u);
+  ctx.quadraticCurveTo(8 * u, -2 * u, 2.2 * u, -7 * u);
+  ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = "rgba(255,220,160,.65)"; ctx.lineWidth = 1.3 * u;
+  ctx.beginPath(); ctx.arc(-3.4 * u, 1.5 * u, 3.6 * u, 2.2, 4.2); ctx.stroke();
+  ctx.fillStyle = "#ffe2ae";                 // droplet mark
+  ctx.beginPath();
+  ctx.moveTo(0, -1.5 * u);
+  ctx.quadraticCurveTo(3 * u, 2.6 * u, 0, 5.4 * u);
+  ctx.quadraticCurveTo(-3 * u, 2.6 * u, 0, -1.5 * u);
+  ctx.fill();
+  ctx.restore();
+}
+function drawParticles(t) {
+  for (const p of G.particles) {
+    const a = 1 - p.life / p.ttl;
+    ctx.globalAlpha = a;
+    ctx.fillStyle = p.color;
+    ctx.beginPath();
+    ctx.arc(MAZE_X + p.x * t, MAZE_Y + p.y * t, p.r, 0, 7);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  // fireflies drifting in the lit dark
+  const now = performance.now();
+  for (let i = 0; i < 14; i++) {
+    const fx = G.rx + 0.5 + Math.sin(now / 1700 + i * 2.4) * (1.6 + hash2(i, 3, 1) * 2);
+    const fy = G.ry + 0.5 + Math.cos(now / 2100 + i * 1.7) * (1.4 + hash2(i, 5, 2) * 1.8);
+    const tw = 0.35 + 0.65 * Math.abs(Math.sin(now / 640 + i * 1.3));
+    ctx.globalAlpha = tw * 0.8;
+    ctx.fillStyle = "#ffe9a8";
+    ctx.beginPath(); ctx.arc(MAZE_X + fx * t, MAZE_Y + fy * t, 1.9, 0, 7); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+
+// ---------- side panel: HUD and the map that fills as you go ----------
+function drawPanel(now) {
+  const L = G.L;
+  ctx.save();
+  rr(PANEL_X - 14, MAZE_Y - 8, PANEL_W + 28, MAZE_S + 16, 12);
+  ctx.fillStyle = "rgba(13,19,42,.88)"; ctx.fill();
+  ctx.strokeStyle = "#2a3768"; ctx.lineWidth = 2; ctx.stroke();
+
+  ctx.textAlign = "left"; ctx.textBaseline = "alphabetic";
+  ctx.fillStyle = "#ffd98a";
+  ctx.font = "700 30px Georgia, serif";
+  ctx.fillText("LANTERN KEEPER", PANEL_X, MAZE_Y + 34);
+  ctx.fillStyle = "#93a4d4";
+  ctx.font = "italic 17px Georgia, serif";
+  ctx.fillText("Level " + (G.levelIdx + 1) + " of 3 — " + L.def.name, PANEL_X, MAZE_Y + 60);
+
+  // big readable counters: the run is timed and counted
+  const cells = [
+    ["LEVEL", (G.levelIdx + 1) + " / 3"],
+    ["TIME", fmtTime(G.timeMs)],
+    ["STEPS", String(G.steps)],
+  ];
+  cells.forEach(([label, value], i) => {
+    const x = PANEL_X + i * 160;
+    ctx.fillStyle = "#7e8fc4";
+    ctx.font = "700 15px Georgia, serif";
+    ctx.fillText(label, x, MAZE_Y + 96);
+    ctx.fillStyle = "#f4ecd8";
+    ctx.font = "700 40px Georgia, serif";
+    ctx.fillText(value, x, MAZE_Y + 136);
+  });
+  // keys in hand, as icons
+  if (L.doors.length) {
+    ctx.fillStyle = "#7e8fc4";
+    ctx.font = "700 15px Georgia, serif";
+    ctx.fillText("KEYS", PANEL_X + 428, MAZE_Y + 96);
+    for (let i = 0; i < L.doors.length; i++) {
+      ctx.save();
+      ctx.globalAlpha = i < G.keysHeld ? 1 : 0.22;
+      const kx = PANEL_X + 448 + i * 50, ky = MAZE_Y + 96;
+      ctx.translate(kx - MAZE_X, ky - MAZE_Y);   // reuse the tile key painter
+      drawKey(0, 0, 44, now, 1);
+      ctx.restore();
+    }
+  }
+  // oil gauge: a bar plus the number, amber turning red as it starves
+  const oilFrac = clamp(G.oil / L.maxOil, 0, 1);
+  ctx.fillStyle = "#7e8fc4";
+  ctx.font = "700 15px Georgia, serif";
+  ctx.fillText("LAMP OIL", PANEL_X, MAZE_Y + 168);
+  ctx.fillStyle = oilFrac < 0.22 ? "#ff7a5c" : "#f4ecd8";
+  ctx.font = "700 26px Georgia, serif";
+  ctx.textAlign = "right";
+  ctx.fillText(G.oil + " / " + L.maxOil, PANEL_X + PANEL_W, MAZE_Y + 170);
+  ctx.textAlign = "left";
+  rr(PANEL_X, MAZE_Y + 178, PANEL_W, 20, 9);
+  ctx.fillStyle = "#131c3a"; ctx.fill();
+  ctx.strokeStyle = "#33427c"; ctx.lineWidth = 1.5; ctx.stroke();
+  if (oilFrac > 0) {
+    const og = ctx.createLinearGradient(PANEL_X, 0, PANEL_X + PANEL_W, 0);
+    if (oilFrac < 0.22) { og.addColorStop(0, "#c93a22"); og.addColorStop(1, "#ff7a3c"); }
+    else { og.addColorStop(0, "#d98a2b"); og.addColorStop(1, "#ffca6a"); }
+    ctx.save();
+    rr(PANEL_X, MAZE_Y + 178, PANEL_W, 20, 9); ctx.clip();
+    ctx.fillStyle = og;
+    ctx.fillRect(PANEL_X, MAZE_Y + 178, PANEL_W * oilFrac, 20);
+    ctx.fillStyle = "rgba(255,255,255,.18)";
+    ctx.fillRect(PANEL_X, MAZE_Y + 178, PANEL_W * oilFrac, 7);
+    ctx.restore();
+  }
+
+  drawMinimap(now);
+
+  // message line and controls
+  ctx.fillStyle = "#ffe2ae";
+  ctx.font = "italic 18px Georgia, serif";
+  if (performance.now() < G.msgUntil) ctx.fillText(G.msg, PANEL_X, MAZE_Y + 568);
+  ctx.fillStyle = "#7e8fc4";
+  ctx.font = "15.5px Georgia, serif";
+  ctx.fillText("Walk: arrow keys / WASD, or click a lit tile", PANEL_X, MAZE_Y + 594);
+  ctx.fillText("R retry this maze   N new maze   P pause   M mute", PANEL_X, MAZE_Y + 616);
+  ctx.fillStyle = "#55648f";
+  ctx.font = "14px Georgia, serif";
+  ctx.fillText("Seed " + G.seed + " — reach the lighthouse before the oil dies.", PANEL_X, MAZE_Y + 638);
+  ctx.restore();
+}
+function drawMinimap(now) {
+  const L = G.L, n = L.n;
+  const size = 292, x0 = PANEL_X + (PANEL_W - size) / 2, y0 = MAZE_Y + 224;
+  ctx.fillStyle = "#7e8fc4";
+  ctx.font = "700 15px Georgia, serif";
+  ctx.textAlign = "left";
+  ctx.fillText("MAP — LIT BY YOUR LANTERN", PANEL_X, y0 - 8);
+  rr(x0 - 6, y0 - 6, size + 12, size + 12, 8);
+  ctx.fillStyle = "#05070f"; ctx.fill();
+  ctx.strokeStyle = "#33427c"; ctx.lineWidth = 1.5; ctx.stroke();
+  const c = size / n;
+  for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) {
+    if (!G.revealed[y * n + x]) continue;   // only what the lantern has shown
+    ctx.fillStyle = L.wall[y][x] ? "#46548a" : "#c8a869";
+    ctx.fillRect(x0 + x * c, y0 + y * c, c + 0.4, c + 0.4);
+  }
+  for (const k of L.keys) if (!k.taken && G.revealed[k.y * n + k.x]) {
+    ctx.fillStyle = "#ffe27a";
+    ctx.beginPath(); ctx.arc(x0 + (k.x + 0.5) * c, y0 + (k.y + 0.5) * c, Math.max(3, c * 0.34), 0, 7); ctx.fill();
+  }
+  for (const d of L.doors) if (!d.open && G.revealed[d.y * n + d.x]) {
+    ctx.fillStyle = "#c8543f";
+    ctx.fillRect(x0 + d.x * c + 1, y0 + d.y * c + 1, c - 2, c - 2);
+  }
+  // exit: a gold beacon dot, ringed so it survives shrinking
+  const exx = x0 + (L.exit.x + 0.5) * c, exy = y0 + (L.exit.y + 0.5) * c;
+  ctx.strokeStyle = "#ffd98a"; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(exx, exy, Math.max(6, c * 0.62) + Math.sin(now / 400) * 1.2, 0, 7); ctx.stroke();
+  ctx.fillStyle = "#ffd98a";
+  ctx.beginPath(); ctx.arc(exx, exy, Math.max(3.6, c * 0.36), 0, 7); ctx.fill();
+  // keeper: a white dot with a dark rim
+  const pxp = x0 + (G.rx + 0.5) * c, pyp = y0 + (G.ry + 0.5) * c;
+  ctx.fillStyle = "#0d1626";
+  ctx.beginPath(); ctx.arc(pxp, pyp, Math.max(5.4, c * 0.52), 0, 7); ctx.fill();
+  ctx.fillStyle = "#ffffff";
+  ctx.beginPath(); ctx.arc(pxp, pyp, Math.max(3.8, c * 0.38), 0, 7); ctx.fill();
+  ctx.fillStyle = "#93a4d4";
+  ctx.font = "italic 14.5px Georgia, serif";
+  ctx.fillText("gold ring: lighthouse    white dot: you", PANEL_X, y0 + size + 26);
+}
+
+// ---------- screens ----------
+function drawButton(x, y, w, h, label, fn, primary) {
+  buttons.push({ x, y, w, h, fn });
+  rr(x, y, w, h, 10);
+  ctx.fillStyle = primary ? "#c8543f" : "rgba(24,34,72,.92)";
+  ctx.fill();
+  ctx.strokeStyle = primary ? "#ffb59a" : "#46548a";
+  ctx.lineWidth = 1.6; ctx.stroke();
+  ctx.fillStyle = "#fff6e6";
+  ctx.font = "700 21px Georgia, serif";
+  ctx.textAlign = "center";
+  ctx.fillText(label, x + w / 2, y + h / 2 + 7);
+  ctx.textAlign = "left";
+}
+function dimAll(alpha) {
+  ctx.fillStyle = "rgba(3,5,12," + alpha + ")";
+  ctx.fillRect(0, 0, W, H);
+}
+function drawTitle(now) {
+  dimAll(0.45);
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#ffd98a";
+  ctx.font = "700 84px Georgia, serif";
+  ctx.shadowColor = "rgba(255,170,60,.55)"; ctx.shadowBlur = 34;
+  ctx.fillText("LANTERN KEEPER", W / 2, 208);
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = "#d8def5";
+  ctx.font = "italic 24px Georgia, serif";
+  ctx.fillText("Carry the light through the night maze. Reach the lighthouse before the oil dies.", W / 2, 252);
+  ctx.font = "19px Georgia, serif";
+  ctx.fillStyle = "#aebadd";
+  const lines = [
+    "Your lantern lights the tiles around you, and every tile it has touched",
+    "stays drawn on the map. The lighthouse beam always shows over the fog —",
+    "but the way there is yours to find, and every step burns oil.",
+    "",
+    "Walk with the arrow keys or WASD, or click a lit tile to path there.",
+    "Brass keys open gates. Oil flasks refill the lamp. Three mazes, each deeper.",
+  ];
+  lines.forEach((s, i) => ctx.fillText(s, W / 2, 308 + i * 29));
+  const pulse = 0.5 + 0.5 * Math.sin(now / 380);
+  ctx.save();
+  ctx.globalAlpha = 0.85 + pulse * 0.15;
+  drawButton(W / 2 - 150, 512, 300, 62, "Light the lantern", () => { Audio8.unlock(); primaryAction(); }, true);
+  ctx.restore();
+  ctx.fillStyle = "#7e8fc4";
+  ctx.font = "15px Georgia, serif";
+  ctx.fillText("Enter also starts  ·  R retry  ·  N new maze  ·  P pause  ·  M mute", W / 2, 616);
+  ctx.textAlign = "left";
+}
+function drawClear(now) {
+  dimAll(0.38);
+  const L = G.L, last = G.levelIdx === LEVELS.length - 1;
+  const bw = 560, bh = 470, bx = (W - bw) / 2, by = (H - bh) / 2;
+  rr(bx, by, bw, bh, 16);
+  ctx.fillStyle = "rgba(13,19,42,.94)"; ctx.fill();
+  ctx.strokeStyle = "#c99b3f"; ctx.lineWidth = 2.5; ctx.stroke();
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#ffd98a";
+  ctx.font = "700 44px Georgia, serif";
+  ctx.fillText(last ? "THE LIGHT IS KEPT" : "LEVEL " + (G.levelIdx + 1) + " CLEAR", W / 2, by + 68);
+  ctx.fillStyle = "#aebadd";
+  ctx.font = "italic 18px Georgia, serif";
+  ctx.fillText(last ? "Three mazes walked, and the lamp never died."
+                    : "The lighthouse keeper nods. The dark deepens ahead.", W / 2, by + 100);
+  // the grade, big enough to read across the room
+  ctx.fillStyle = G.grade === "S" ? "#ffd94e" : G.grade === "A" ? "#ffb59a" : "#aebadd";
+  ctx.font = "700 120px Georgia, serif";
+  ctx.shadowColor = "rgba(255,190,80,.5)"; ctx.shadowBlur = G.grade === "S" ? 30 : 0;
+  ctx.fillText(G.grade, W / 2, by + 232);
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = "#7e8fc4";
+  ctx.font = "700 14px Georgia, serif";
+  ctx.fillText("GRADE", W / 2, by + 256);
+  const rows = [
+    ["TIME", fmtTime(G.timeMs)],
+    ["STEPS", G.steps + "  (shortest route " + L.routeLen + ")"],
+    ["OIL LEFT", G.oil + " / " + L.maxOil],
+  ];
+  if (last) rows.push(["ALL THREE MAZES", fmtTime(G.totalTimeMs) + "  ·  " + G.totalSteps + " steps"]);
+  rows.forEach(([k, v], i) => {
+    const y = by + 292 + i * 30;
+    ctx.textAlign = "right";
+    ctx.fillStyle = "#7e8fc4"; ctx.font = "700 15px Georgia, serif";
+    ctx.fillText(k, W / 2 - 18, y);
+    ctx.textAlign = "left";
+    ctx.fillStyle = "#f4ecd8"; ctx.font = "700 21px Georgia, serif";
+    ctx.fillText(v, W / 2 + 18, y);
+  });
+  const btnY = by + bh - 66;
+  drawButton(W / 2 - 252, btnY, 240, 50, last ? "Walk again" : "Next maze  →",
+             () => { Audio8.unlock(); nextLevel(); }, true);
+  drawButton(W / 2 + 12, btnY, 240, 50, "Replay this maze",
+             () => { loadLevel(G.levelIdx, G.seed); G.screen = "play"; }, false);
+  ctx.textAlign = "left";
+}
+function drawFail() {
+  dimAll(0.55);
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#ff9a7a";
+  ctx.font = "700 56px Georgia, serif";
+  ctx.fillText("THE LANTERN DIES", W / 2, 300);
+  ctx.fillStyle = "#d8def5";
+  ctx.font = "italic 21px Georgia, serif";
+  ctx.fillText("The oil is gone, " + G.steps + " steps in. The lighthouse still burns, somewhere.", W / 2, 344);
+  ctx.font = "18px Georgia, serif";
+  ctx.fillStyle = "#aebadd";
+  ctx.fillText("Same maze, same seed — you know the way better now.", W / 2, 378);
+  drawButton(W / 2 - 150, 424, 300, 58, "Relight and retry",
+             () => { Audio8.unlock(); loadLevel(G.levelIdx, G.seed); G.screen = "play"; }, true);
+  drawButton(W / 2 - 150, 498, 300, 50, "A different maze",
+             () => { loadLevel(G.levelIdx, (Math.random() * 0x7fffffff) | 0); G.screen = "play"; }, false);
+  ctx.textAlign = "left";
+}
+function drawPaused() {
+  dimAll(0.5);
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#f4ecd8";
+  ctx.font = "700 52px Georgia, serif";
+  ctx.fillText("PAUSED", W / 2, 340);
+  ctx.fillStyle = "#aebadd";
+  ctx.font = "italic 19px Georgia, serif";
+  ctx.fillText("The flame waits. Press P or click to walk on.", W / 2, 380);
+  drawButton(W / 2 - 120, 412, 240, 54, "Walk on", () => { G.paused = false; }, true);
+  ctx.textAlign = "left";
+}
+
+// ---------- main loop ----------
+function frame(ts) {
+  requestAnimationFrame(frame);
+  const dt = Math.min(0.05, G.lastTs ? (ts - G.lastTs) / 1000 : 0.016);
+  G.lastTs = ts;
+  buttons = [];
+  if (!G.paused && (G.screen === "play" || G.anim)) {
+    if (G.screen === "play" && G.started) G.timeMs += dt * 1000;
+    if (G.bump > 0) G.bump = Math.max(0, G.bump - dt * 5);
+    if (G.anim) {
+      G.anim.t += dt / G.anim.dur;
+      G.walkPhase += dt * 17;
+      const t = Math.min(1, G.anim.t);
+      const e = t * t * (3 - 2 * t);          // smoothstep slide between tiles
+      G.rx = lerp(G.anim.fx, G.anim.tx, e);
+      G.ry = lerp(G.anim.fy, G.anim.ty, e);
+      if (t >= 1) {
+        G.rx = G.anim.tx; G.ry = G.anim.ty; G.anim = null;
+        const next = G.moveQueue.shift() ||
+                     (held.length ? held[held.length - 1] : null);
+        if (next && G.screen === "play") tryStep(next.x, next.y);
+      }
+    } else if (G.moveQueue.length) {
+      const next = G.moveQueue.shift();
+      tryStep(next.x, next.y);
+    }
+  }
+  for (const p of G.particles) {
+    p.life += dt; p.x += p.vx * dt; p.y += p.vy * dt; p.vy -= 0.6 * dt;
+  }
+  G.particles = G.particles.filter(p => p.life < p.ttl);
+
+  drawBackground(ts);
+  drawMaze(ts);
+  drawPanel(ts);
+  if (G.screen === "title") drawTitle(ts);
+  else if (G.screen === "clear") drawClear(ts);
+  else if (G.screen === "fail") drawFail();
+  else if (G.paused) drawPaused();
+}
+function fitStage() {
+  const s = Math.min(window.innerWidth / W, window.innerHeight / H);
+  cv.style.width = Math.floor(W * s) + "px";
+  cv.style.height = Math.floor(H * s) + "px";
+}
+window.addEventListener("resize", fitStage);
+
+// A small read-only handle so the game can be play-tested by script:
+// state snapshots and the same step function the keyboard uses.
+window.LanternKeeper = {
+  state() {
+    const L = G.L;
+    return { screen: G.screen, paused: G.paused, level: G.levelIdx + 1, seed: G.seed,
+             x: G.px, y: G.py, steps: G.steps, oil: G.oil, maxOil: L.maxOil,
+             keysHeld: G.keysHeld, timeMs: Math.round(G.timeMs), grade: G.grade,
+             routeLen: L.routeLen, exit: { ...L.exit },
+             doors: L.doors.map(d => ({ x: d.x, y: d.y, open: d.open })),
+             keys: L.keys.map(k => ({ x: k.x, y: k.y, taken: k.taken })),
+             flasks: L.flasks.map(f => ({ x: f.x, y: f.y, taken: f.taken })),
+             revealed: G.revealed.reduce((a, v) => a + v, 0), tiles: L.n * L.n,
+             animating: !!G.anim, queued: G.moveQueue.length };
+  },
+  step(dx, dy) { return tryStep(dx, dy); },
+  pathTo(x, y) { queuePathTo(x, y); },
+  start() { Audio8.unlock(); if (G.screen === "title") primaryAction(); },
+  next() { if (G.screen === "clear") nextLevel(); },
+  load(level, seed) { loadLevel(clamp(level - 1, 0, 2), seed >>> 0); G.screen = "play"; },
+  // full-knowledge route for automated play-testing only; the mouse path
+  // finder above never uses it and stays inside lit tiles.
+  solveRoute() {
+    const L = G.L, stops = [];
+    for (let i = 0; i < L.doors.length; i++) { stops.push(L.keys[i]); stops.push(L.doors[i]); }
+    stops.push(L.exit);
+    const cells = [[G.px, G.py]];
+    let cursor = { x: G.px, y: G.py };
+    const opened = new Set(L.doors.filter(d => d.open).map(d => key2(d.x, d.y)));
+    for (const stop of stops) {
+      if (stop.taken || stop.open) { continue; }
+      const shut = new Set(L.doors.filter(d => !opened.has(key2(d.x, d.y)) &&
+                                               !(d.x === stop.x && d.y === stop.y))
+                                  .map(d => key2(d.x, d.y)));
+      const { dist, prev } = bfs(L.wall, L.n, cursor.x, cursor.y, shut, opened);
+      if (dist[stop.y * L.n + stop.x] === -1) return null;
+      const leg = pathFrom(prev, L.n, stop.x, stop.y);
+      for (let i = 1; i < leg.length; i++) cells.push(leg[i]);
+      cursor = stop;
+      if (L.doors.includes(stop)) opened.add(key2(stop.x, stop.y));
+    }
+    return cells;
+  },
+};
+
+loadLevel(G.levelIdx, G.seed);
+G.revealed.fill(1);                         // a lit maze behind the title
+fitStage();
+cv.focus();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
